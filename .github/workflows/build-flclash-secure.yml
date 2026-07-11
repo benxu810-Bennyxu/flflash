@@ -1,0 +1,117 @@
+name: Build patched FlClash macOS
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-verify:
+    runs-on: macos-latest
+    timeout-minutes: 180
+
+    steps:
+      - name: Check out official FlClash v0.8.93
+        uses: actions/checkout@v4
+        with:
+          repository: chen08209/FlClash
+          ref: v0.8.93
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Verify official source commit
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "45015f856b44cb52cca755c04c885d73c45ae6b9"
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24.0"
+          cache-dependency-path: core/go.sum
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: "3.41.9"
+          cache: true
+
+      - name: Restore HTTPS certificate validation
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path("lib/common/http.dart")
+          source = path.read_text()
+          insecure = "    client.badCertificateCallback = (_, _, _) => true;\n"
+          if source.count(insecure) != 1:
+              raise SystemExit("Expected exactly one insecure certificate callback")
+          path.write_text(source.replace(insecure, ""))
+          PY
+          if rg -n "badCertificateCallback\s*=.*true" lib; then
+            echo "Insecure certificate callback still present"
+            exit 1
+          fi
+          git diff --check
+          git diff -- lib/common/http.dart
+
+      - name: Resolve dependencies
+        run: flutter pub get
+
+      - name: Static analysis
+        run: flutter analyze --no-fatal-infos
+
+      - name: Run test suite
+        run: flutter test --reporter expanded
+
+      - name: Run three clean macOS Debug builds
+        shell: bash
+        run: |
+          mkdir -p verification
+          for run in 1 2 3; do
+            echo "Starting clean Debug build $run of 3"
+            flutter clean
+            flutter pub get
+            flutter build macos --debug
+            app="build/macos/Build/Products/Debug/FlClash.app"
+            test -d "$app"
+            codesign --verify --deep --strict --verbose=2 "$app"
+            shasum -a 256 "$app/Contents/MacOS/FlClash" "$app/Contents/MacOS/FlClashCore" > "verification/debug-build-$run.sha256"
+          done
+
+      - name: Build clean Release app and DMG
+        shell: bash
+        run: |
+          flutter clean
+          flutter pub get
+          flutter build macos --release
+          app="build/macos/Build/Products/Release/FlClash.app"
+          test -d "$app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          ! rg -n "badCertificateCallback\s*=.*true" lib
+          mkdir -p dist/dmg-root
+          cp -R "$app" dist/dmg-root/
+          ln -s /Applications dist/dmg-root/Applications
+          hdiutil create \
+            -volname "FlClash Secure 0.8.93" \
+            -srcfolder dist/dmg-root \
+            -ov \
+            -format UDZO \
+            "dist/FlClash-0.8.93-secure-macos-arm64.dmg"
+          shasum -a 256 "dist/FlClash-0.8.93-secure-macos-arm64.dmg" > "dist/SHA256SUMS"
+          hdiutil verify "dist/FlClash-0.8.93-secure-macos-arm64.dmg"
+
+      - name: Upload patched DMG
+        uses: actions/upload-artifact@v4
+        with:
+          name: FlClash-0.8.93-secure-macos-arm64
+          path: |
+            dist/FlClash-0.8.93-secure-macos-arm64.dmg
+            dist/SHA256SUMS
+            verification/*.sha256
+          if-no-files-found: error
+          retention-days: 14
